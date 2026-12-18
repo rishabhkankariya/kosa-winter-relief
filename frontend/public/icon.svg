@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192" width="192" height="192">
+  <defs>
+    <linearGradient id="kosaGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ff4c70" />
+      <stop offset="100%" stop-color="#fb6501" />
+    </linearGradient>
+  </defs>
+  <rect width="192" height="192" rx="44" fill="#2a1150" />
+  <circle cx="96" cy="96" r="64" fill="url(#kosaGrad)" />
+  <text x="96" y="114" text-anchor="middle" font-family="sans-serif" font-weight="800" font-size="68" fill="#ffffff">को</text>
+</svg>
