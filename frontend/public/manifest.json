@@ -1,0 +1,17 @@
+{
+  "name": "Kosa (कोसा) · Winter Warmth & Night Shelters",
+  "short_name": "Kosa · कोसा",
+  "description": "Pan-India Rain Basera night shelter finder, blanket routing, and hot meal rescue.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#2a1150",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "192x192",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

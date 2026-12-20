@@ -1,0 +1,606 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Kosa (कोसा) - Budget-Optimized (<$5) Pan-India Winter Shelter, Blanket & Hot Meal Relief Platform.
+  Uses Graviton2 ARM64 Lambda, HTTP API v2, DynamoDB On-Demand, SES OTP, SNS, S3+Polly, and CloudFront static CDN.
+
+Parameters:
+  AllowedOrigin:
+    Type: String
+    Default: ''
+    Description: Optional extra CORS origin (e.g. https://kosa.org.in). CloudFront HTTPS URL is always allowed automatically.
+  SesSenderEmail:
+    Type: String
+    Default: noreply@kosa.org.in
+    Description: Verified Amazon SES sender email for OTP verification emails
+  JwtSigningSecret:
+    Type: String
+    NoEcho: true
+    Default: replace-with-64-char-random-secret-before-production
+    Description: Secret key used to sign JWT tokens & seal shelter gate PINs (free replacement for $1/mo KMS CMK)
+  UseCustomerKmsKey:
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'false'
+    Description: Keep false ($0/mo AWS-managed SSE encryption). Set true only if you want a dedicated KMS CMK ($1/mo).
+  LocalEmailSandboxPreview:
+    Type: String
+    AllowedValues: ['0', '1']
+    Default: '0'
+    Description: Keep 0 in production SES. Set 1 temporarily only for sandbox demos when recipient emails cannot be pre-verified.
+  BudgetAlertEmail:
+    Type: String
+    Default: ''
+    Description: Optional email to receive AWS Budgets $5 guardrail alerts (50%, 80%, 95% forecasted)
+  CustomDomainName:
+    Type: String
+    Default: ''
+    Description: Optional custom domain alias on CloudFront (e.g. kosa.projectsbyrishabh.xyz)
+  AcmCertificateArn:
+    Type: String
+    Default: ''
+    Description: Optional ACM SSL certificate ARN in us-east-1 (free) for CustomDomainName
+
+Conditions:
+  CreateCustomerKmsKey: !Equals [!Ref UseCustomerKmsKey, 'true']
+  HasCustomOrigin: !Not [!Equals [!Ref AllowedOrigin, '']]
+  HasBudgetAlertEmail: !Not [!Equals [!Ref BudgetAlertEmail, '']]
+  HasCustomDomain: !And
+    - !Not [!Equals [!Ref CustomDomainName, '']]
+    - !Not [!Equals [!Ref AcmCertificateArn, '']]
+
+Globals:
+  Function:
+    Runtime: python3.11
+    Architectures:
+      - arm64
+    Timeout: 15
+    MemorySize: 256
+    Environment:
+      Variables:
+        SHELTERS_TABLE: !Ref SheltersTable
+        BUNDLES_TABLE: !Ref BundlesTable
+        CLAIMS_TABLE: !Ref ClaimsTable
+        COLDSPOTS_TABLE: !Ref ColdSpotsTable
+        IDEMPOTENCY_TABLE: !Ref IdempotencyTable
+        USERS_TABLE: !Ref UsersTable
+        AUDIT_TABLE: !Ref AuditLedgerTable
+        GRIEVANCES_TABLE: !Ref GrievancesTable
+        CONSENTS_TABLE: !Ref ConsentsTable
+        VERIFICATIONS_TABLE: !Ref VerificationsTable
+        ALERTS_TOPIC_ARN: !Ref MidRouteAlertsTopic
+        MEDIA_BUCKET: !Ref MediaBucket
+        KOSA_SES_SENDER: !Ref SesSenderEmail
+        KOSA_SMTP_PARAM_PREFIX: !Sub "/kosa/${AWS::StackName}"
+        KOSA_SMTP_HOST: smtp.gmail.com
+        KOSA_SMTP_PORT: '587'
+        KOSA_JWT_SECRET: !Ref JwtSigningSecret
+        KOSA_KMS_KEY_ID: !If [CreateCustomerKmsKey, !Ref KosaSigningKey, '']
+        KOSA_ALLOWED_ORIGIN: !If
+          - HasCustomDomain
+          - !Sub "https://${FrontendDistribution.DomainName},https://${CustomDomainName}"
+          - !If
+            - HasCustomOrigin
+            - !Sub "https://${FrontendDistribution.DomainName},${AllowedOrigin}"
+            - !Sub "https://${FrontendDistribution.DomainName}"
+        KOSA_LOCAL_BOOTSTRAP: '0'
+        KOSA_LOCAL_EMAIL_SANDBOX: !Ref LocalEmailSandboxPreview
+        KOSA_SEED_DEMO: '1'
+        POWERTOOLS_SERVICE_NAME: kosa-api
+
+Resources:
+  # Optional Customer Managed Key (disabled by default to save $1.00/mo on <$5 budget)
+  KosaSigningKey:
+    Type: AWS::KMS::Key
+    Condition: CreateCustomerKmsKey
+    Properties:
+      Description: Optional Kosa KMS CMK for compliance envelope key derivation
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: EnableRootAccountPermissions
+            Effect: Allow
+            Principal:
+              AWS: !Sub arn:aws:iam::${AWS::AccountId}:root
+            Action: kms:*
+            Resource: '*'
+
+  # Free-tier HTTP API v2 (~71% cheaper than REST API) with burst throttling guardrail
+  KosaHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 50
+        ThrottlingRateLimit: 25
+      CorsConfiguration:
+        AllowOrigins:
+          - !Sub "https://${FrontendDistribution.DomainName}"
+          - !If [HasCustomDomain, !Sub "https://${CustomDomainName}", 'https://127.0.0.1:3000']
+          - !If [HasCustomOrigin, !Ref AllowedOrigin, 'http://127.0.0.1:3000']
+          - http://localhost:3000
+        AllowMethods:
+          - GET
+          - POST
+          - PATCH
+          - OPTIONS
+        AllowHeaders:
+          - Content-Type
+          - Authorization
+          - Idempotency-Key
+
+  # DynamoDB On-Demand tables ($0 when idle; AWS-managed SSE encryption at $0/mo)
+  SheltersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: Kosa_Shelters
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      AttributeDefinitions:
+        - AttributeName: shelter_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: shelter_id
+          KeyType: HASH
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+
+  BundlesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: Kosa_Bundles
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      AttributeDefinitions:
+        - AttributeName: bundle_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: bundle_id
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ttl_epoch
+        Enabled: true
+
+  ClaimsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: Kosa_Claims
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      AttributeDefinitions:
+        - AttributeName: claim_id
+          AttributeType: S
+        - AttributeName: target_shelter_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: claim_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: by_shelter
+          KeySchema:
+            - AttributeName: target_shelter_id
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+  ColdSpotsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: Kosa_ColdSpots
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      AttributeDefinitions:
+        - AttributeName: spot_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: spot_id
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ttl_epoch
+        Enabled: true
+
+  IdempotencyTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: Kosa_Idempotency
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: expiration
+        Enabled: true
+
+  UsersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: Kosa_Users
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      AttributeDefinitions:
+        - AttributeName: user_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: user_id
+          KeyType: HASH
+
+  AuditLedgerTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: Kosa_AuditLedger
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      AttributeDefinitions:
+        - AttributeName: audit_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: audit_id
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ttl_epoch
+        Enabled: true
+
+  GrievancesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: Kosa_Grievances
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      AttributeDefinitions:
+        - AttributeName: grievance_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: grievance_id
+          KeyType: HASH
+
+  ConsentsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: Kosa_Consents
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      AttributeDefinitions:
+        - AttributeName: consent_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: consent_id
+          KeyType: HASH
+
+  VerificationsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: Kosa_Verifications
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      AttributeDefinitions:
+        - AttributeName: email
+          AttributeType: S
+      KeySchema:
+        - AttributeName: email
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ttl_epoch
+        Enabled: true
+
+  MidRouteAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: Kosa_MidRouteAlerts
+
+  # Cached Amazon Polly Hindi audio with 90-day lifecycle expiry
+  MediaBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireCachedAudioAfter90Days
+            Status: Enabled
+            ExpirationInDays: 90
+
+  # Private S3 Bucket + CloudFront OAC CDN ($0 build fees, free HTTPS on *.cloudfront.net)
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  FrontendOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "${AWS::StackName}-frontend-oac"
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  SpaRewriteFunction:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: !Sub "${AWS::StackName}-spa-rewrite"
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Append index.html for static Next.js trailingSlash routes
+        Runtime: cloudfront-js-2.0
+      FunctionCode: |
+        function handler(event) {
+          var req = event.request;
+          var uri = req.uri;
+          if (uri.endsWith('/')) {
+            req.uri += 'index.html';
+          } else if (!uri.includes('.')) {
+            req.uri += '/index.html';
+          }
+          return req;
+        }
+
+  FrontendDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: Kosa Static Frontend CDN (India + Global)
+        PriceClass: PriceClass_200
+        DefaultRootObject: index.html
+        Aliases: !If
+          - HasCustomDomain
+          - - !Ref CustomDomainName
+          - !Ref AWS::NoValue
+        Origins:
+          - Id: S3Frontend
+            DomainName: !GetAtt FrontendBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt FrontendOriginAccessControl.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+        DefaultCacheBehavior:
+          TargetOriginId: S3Frontend
+          ViewerProtocolPolicy: redirect-to-https
+          Compress: true
+          AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+          CachedMethods:
+            - GET
+            - HEAD
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          FunctionAssociations:
+            - EventType: viewer-request
+              FunctionARN: !GetAtt SpaRewriteFunction.FunctionARN
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+          - ErrorCode: 404
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+        ViewerCertificate: !If
+          - HasCustomDomain
+          - AcmCertificateArn: !Ref AcmCertificateArn
+            SslSupportMethod: sni-only
+            MinimumProtocolVersion: TLSv1.2_2021
+          - CloudFrontDefaultCertificate: true
+
+  FrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontOACRead
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub "${FrontendBucket.Arn}/*"
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub "arn:aws:cloudfront::${AWS::AccountId}:distribution/${FrontendDistribution}"
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: src.handlers.api.lambda_handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SheltersTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref BundlesTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ClaimsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ColdSpotsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref IdempotencyTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref UsersTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref AuditLedgerTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref GrievancesTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ConsentsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref VerificationsTable
+        - S3CrudPolicy:
+            BucketName: !Ref MediaBucket
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt MidRouteAlertsTopic.TopicName
+        - Statement:
+            - Effect: Allow
+              Action:
+                - polly:SynthesizeSpeech
+                - ses:SendEmail
+                - ses:SendRawEmail
+                - ses:ListIdentities
+                - dynamodb:ListTables
+                - sns:ListTopics
+                - s3:ListAllMyBuckets
+              Resource: '*'
+            - Effect: Allow
+              Action:
+                - ssm:GetParameter
+                - ssm:GetParameters
+              Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/kosa/${AWS::StackName}/*"
+      Events:
+        ApiProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref KosaHttpApi
+            Path: /{proxy+}
+            Method: ANY
+
+  ReRouteDispatcherFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: src.handlers.reroute.lambda_handler
+      MemorySize: 128
+      Timeout: 10
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SheltersTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ClaimsTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt MidRouteAlertsTopic.TopicName
+      Events:
+        SheltersStream:
+          Type: DynamoDB
+          Properties:
+            Stream: !GetAtt SheltersTable.StreamArn
+            StartingPosition: LATEST
+            BatchSize: 10
+
+  ExpirySweepFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: src.handlers.expiry.lambda_handler
+      MemorySize: 128
+      Timeout: 10
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref BundlesTable
+      Events:
+        Every15Minutes:
+          Type: Schedule
+          Properties:
+            Schedule: rate(15 minutes)
+
+  # 7-day log retention prevents unbounded CloudWatch storage cost
+  ApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ApiFunction}"
+      RetentionInDays: 7
+
+  ReRouteLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ReRouteDispatcherFunction}"
+      RetentionInDays: 7
+
+  ExpiryLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ExpirySweepFunction}"
+      RetentionInDays: 7
+
+  # Free AWS Budgets $5 guardrail (first 2 budgets are $0/month)
+  KosaBudgetAlert:
+    Type: AWS::Budgets::Budget
+    Condition: HasBudgetAlertEmail
+    Properties:
+      Budget:
+        BudgetName: !Sub "${AWS::StackName}-5usd-guardrail"
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: 5
+          Unit: USD
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 50
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref BudgetAlertEmail
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref BudgetAlertEmail
+        - Notification:
+            NotificationType: FORECASTED
+            ComparisonOperator: GREATER_THAN
+            Threshold: 95
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref BudgetAlertEmail
+
+Outputs:
+  FrontendUrl:
+    Description: Primary Public HTTPS URL for Kosa Frontend
+    Value: !If [HasCustomDomain, !Sub "https://${CustomDomainName}", !Sub "https://${FrontendDistribution.DomainName}"]
+  CloudFrontUrl:
+    Description: Default CloudFront HTTPS URL
+    Value: !Sub "https://${FrontendDistribution.DomainName}"
+  ApiUrl:
+    Description: HTTP API endpoint URL
+    Value: !Sub "https://${KosaHttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+  FrontendBucketName:
+    Description: Private S3 bucket holding Next.js static export
+    Value: !Ref FrontendBucket
+  CloudFrontDistributionId:
+    Description: CloudFront distribution ID for cache invalidation
+    Value: !Ref FrontendDistribution
+  MediaBucketName:
+    Description: S3 bucket for cached Polly hi-IN audio
+    Value: !Ref MediaBucket
+  AlertsTopicArn:
+    Description: SNS topic ARN for mid-route shelter alerts
+    Value: !Ref MidRouteAlertsTopic

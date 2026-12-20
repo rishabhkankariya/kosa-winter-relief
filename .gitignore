@@ -1,0 +1,15 @@
+node_modules/
+.next/
+.venv/
+__pycache__/
+*.pyc
+.env
+.env.local
+.aws-sam/
+.aws-build/
+packaged.yaml
+backend/data/
+dist/
+out/
+*.tsbuildinfo
+.DS_Store
