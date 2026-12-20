@@ -1,0 +1,122 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+html,
+body {
+  background-color: #ffffff;
+  color: #2a1150;
+  overflow-x: clip;
+}
+
+.goo-capsule {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.94) 0%, rgba(245, 243, 247, 0.88) 100%);
+  border: 1.5px solid rgba(255, 255, 255, 0.95);
+  box-shadow:
+    inset 0 2px 3px rgba(255, 255, 255, 0.95),
+    inset 0 -3px 6px rgba(42, 17, 80, 0.05),
+    0 12px 30px -10px rgba(42, 17, 80, 0.14);
+  backdrop-filter: blur(12px);
+}
+
+.goo-amber {
+  background: linear-gradient(180deg, #ffb02e 0%, #fb6501 100%);
+  color: #ffffff;
+  border: 1.5px solid rgba(255, 255, 255, 0.45);
+  box-shadow:
+    inset 0 2px 2px rgba(255, 255, 255, 0.45),
+    0 8px 20px -6px rgba(251, 101, 1, 0.4);
+}
+
+.goo-plum {
+  background: linear-gradient(180deg, #3a196e 0%, #2a1150 100%);
+  color: #ffffff;
+  border: 1.5px solid rgba(255, 255, 255, 0.2);
+  box-shadow:
+    inset 0 2px 2px rgba(255, 255, 255, 0.22),
+    0 8px 20px -6px rgba(42, 17, 80, 0.35);
+}
+
+.olio-ring {
+  background: linear-gradient(135deg, #fb6501 0%, #ff4c70 100%);
+  padding: 5px;
+  border-radius: 9999px;
+}
+
+/* Crisp, clean elevation hover (no button jiggle) */
+.clean-btn {
+  transition: transform 0.18s ease, box-shadow 0.18s ease, filter 0.18s ease;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .clean-btn:hover {
+    transform: translateY(-1px);
+    filter: brightness(1.03);
+  }
+  .clean-btn:active {
+    transform: translateY(0px);
+  }
+  .float-gentle {
+    animation: floatGentle 4.6s ease-in-out infinite;
+  }
+  .mascot-blink {
+    animation: blinkEyes 4.5s infinite;
+    transform-origin: center;
+  }
+  .lantern-pulse {
+    animation: lanternPulse 2.4s ease-in-out infinite;
+  }
+  .route-rider {
+    offset-path: path("M 28 70 Q 150 18 272 70");
+    animation: rideAlong 3.2s ease-in-out infinite;
+  }
+  .fade-slide-in {
+    animation: fadeSlideIn 0.28s ease-out both;
+  }
+  .eq-bar-1 {
+    animation: eqBar 0.7s ease-in-out infinite alternate;
+  }
+  .eq-bar-2 {
+    animation: eqBar 0.5s ease-in-out 0.15s infinite alternate;
+  }
+  .eq-bar-3 {
+    animation: eqBar 0.65s ease-in-out 0.3s infinite alternate;
+  }
+}
+
+@keyframes fadeSlideIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes eqBar {
+  from { transform: scaleY(0.35); }
+  to { transform: scaleY(1); }
+}
+
+@keyframes floatGentle {
+  0%, 100% { transform: translateY(0px); }
+  50% { transform: translateY(-7px); }
+}
+
+@keyframes blinkEyes {
+  0%, 92%, 100% { transform: scaleY(1); }
+  96% { transform: scaleY(0.1); }
+}
+
+@keyframes lanternPulse {
+  0%, 100% { opacity: 0.45; transform: scale(0.96); }
+  50% { opacity: 0.85; transform: scale(1.08); }
+}
+
+@keyframes rideAlong {
+  0% { offset-distance: 0%; }
+  50% { offset-distance: 100%; }
+  100% { offset-distance: 100%; }
+}
