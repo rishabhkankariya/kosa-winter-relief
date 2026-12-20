@@ -2,7 +2,7 @@
 .SYNOPSIS
     Deploys Kosa (Backend Serverless + Frontend Static S3/CloudFront) onto AWS for under $5.
 .EXAMPLE
-    .\deploy_aws.ps1 -Profile "kosa" -BudgetAlertEmail "you@example.com" -SesSenderEmail "you@example.com"
+    .\scripts\deploy_aws.ps1 -Profile "kosa" -BudgetAlertEmail "you@example.com" -SesSenderEmail "you@example.com"
 #>
 param(
     [string]$StackName = "kosa-prod",
@@ -22,7 +22,8 @@ $ErrorActionPreference = "Stop"
 $PrevAwsProfile = $env:AWS_PROFILE
 if ($Profile) { $env:AWS_PROFILE = $Profile }
 try {
-$RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$RepoRoot = Split-Path -Parent $ScriptDir
 $BackendDir = Join-Path $RepoRoot "backend"
 $FrontendDir = Join-Path $RepoRoot "frontend"
 

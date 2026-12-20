@@ -22,7 +22,7 @@ No AWS SAM CLI installation is required — `deploy_aws.ps1` uses standard **AWS
 
 ```powershell
 # Replace with your real email address so AWS verifies it for SES OTP emails and $5 budget alerts:
-.\deploy_aws.ps1 -SesSenderEmail "your-email@gmail.com" -BudgetAlertEmail "your-email@gmail.com"
+.\scripts\deploy_aws.ps1 -SesSenderEmail "your-email@gmail.com" -BudgetAlertEmail "your-email@gmail.com"
 ```
 
 ### Important Note for New AWS Accounts (SES Sandbox)
@@ -33,7 +33,7 @@ No AWS SAM CLI installation is required — `deploy_aws.ps1` uses standard **AWS
 
 ## Automated GitHub Actions CI/CD (`git push` -> Live AWS)
 
-[`.github/workflows/ci-cd.yml`](.github/workflows/ci-cd.yml) runs `pytest -v`, TypeScript typecheck (`npx tsc --noEmit`), and Next.js static export checks on pull requests and pushes, and automatically updates AWS (`kosa-prod` Lambda + CloudFormation + S3/CloudFront CDN + smoke check) on every push to `main` or `master` at **\$0.00/mo** CI cost.
+[`.github/workflows/ci-cd.yml`](../.github/workflows/ci-cd.yml) runs `pytest -v`, TypeScript typecheck (`npx tsc --noEmit`), and Next.js static export checks on pull requests and pushes, and automatically updates AWS (`kosa-prod` Lambda + CloudFormation + S3/CloudFront CDN + smoke check) on every push to `main` or `master` at **\$0.00/mo** CI cost.
 
 1. In your GitHub repo open **Settings -> Secrets and variables -> Actions -> New repository secret**:
    - Add `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` for `kosa-deployer` *(or `AWS_ROLE_ARN` if using GitHub OIDC)*.
