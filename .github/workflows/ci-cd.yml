@@ -1,0 +1,228 @@
+name: Kosa CI/CD (Test + Deploy AWS)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: kosa-aws-deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
+  STACK_NAME: ${{ vars.KOSA_STACK_NAME || 'kosa-prod' }}
+  SES_SENDER_EMAIL: ${{ vars.KOSA_SES_SENDER || 'kosa.relief.india@gmail.com' }}
+  BUDGET_ALERT_EMAIL: ${{ vars.KOSA_BUDGET_EMAIL || 'kosa.relief.india@gmail.com' }}
+  LOCAL_EMAIL_SANDBOX_PREVIEW: ${{ vars.KOSA_EMAIL_SANDBOX_PREVIEW || '1' }}
+  CUSTOM_DOMAIN_NAME: ${{ vars.KOSA_CUSTOM_DOMAIN || 'kosa.projectsbyrishabh.xyz' }}
+  ACM_CERTIFICATE_ARN: ${{ vars.KOSA_ACM_CERT_ARN || 'arn:aws:acm:us-east-1:573636634338:certificate/1680fc5e-3611-498d-be65-bf772682e98e' }}
+
+jobs:
+  test:
+    name: Backend Tests & Frontend Build Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: backend/requirements*.txt
+
+      - name: Install backend dependencies & run pytest
+        working-directory: backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pytest -v
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies & verify static export build
+        working-directory: frontend
+        env:
+          NEXT_OUTPUT_EXPORT: '1'
+        run: |
+          npm ci
+          npx tsc --noEmit
+          npm run build
+
+  deploy:
+    name: Package & Deploy to AWS (ap-south-1)
+    needs: test
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify AWS credentials configured in GitHub Secrets
+        env:
+          HAS_OIDC: ${{ secrets.AWS_ROLE_ARN != '' }}
+          HAS_KEYS: ${{ secrets.AWS_ACCESS_KEY_ID != '' && secrets.AWS_SECRET_ACCESS_KEY != '' }}
+        run: |
+          if [ "$HAS_OIDC" != "true" ] && [ "$HAS_KEYS" != "true" ]; then
+            echo "::error::Add AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY (or AWS_ROLE_ARN) under GitHub Repo Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+      - name: Configure AWS Credentials (OIDC)
+        if: secrets.AWS_ROLE_ARN != ''
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Configure AWS Credentials (IAM Access Keys)
+        if: secrets.AWS_ROLE_ARN == '' && secrets.AWS_ACCESS_KEY_ID != ''
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build slim Linux ARM64 Lambda bundle
+        working-directory: backend
+        run: python build_lambda.py
+
+      - name: Ensure S3 deployment bucket, SSM JWT secret & SES identity
+        id: prep
+        env:
+          GH_JWT_SECRET: ${{ secrets.KOSA_JWT_SECRET }}
+        run: |
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          ARTIFACT_BUCKET="kosa-cfn-artifacts-${ACCOUNT_ID}-${AWS_REGION}"
+
+          if ! aws s3api head-bucket --bucket "$ARTIFACT_BUCKET" --region "$AWS_REGION" 2>/dev/null; then
+            if [ "$AWS_REGION" = "us-east-1" ]; then
+              aws s3api create-bucket --bucket "$ARTIFACT_BUCKET" --region "$AWS_REGION"
+            else
+              aws s3api create-bucket --bucket "$ARTIFACT_BUCKET" --region "$AWS_REGION" --create-bucket-configuration "LocationConstraint=${AWS_REGION}"
+            fi
+            aws s3api put-public-access-block --bucket "$ARTIFACT_BUCKET" --public-access-block-configuration "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true"
+            aws s3api put-bucket-lifecycle-configuration --bucket "$ARTIFACT_BUCKET" --lifecycle-configuration '{"Rules":[{"ID":"ExpireArtifacts7Days","Status":"Enabled","Filter":{"Prefix":""},"Expiration":{"Days":7}}]}'
+          fi
+
+          SSM_PARAM="/kosa/${STACK_NAME}/jwt-secret"
+          if [ -n "$GH_JWT_SECRET" ]; then
+            JWT_SECRET="$GH_JWT_SECRET"
+          else
+            JWT_SECRET=$(aws ssm get-parameter --name "$SSM_PARAM" --with-decryption --region "$AWS_REGION" --query Parameter.Value --output text 2>/dev/null || true)
+            if [ -z "$JWT_SECRET" ]; then
+              JWT_SECRET=$(openssl rand -hex 32)
+              aws ssm put-parameter --name "$SSM_PARAM" --type SecureString --value "$JWT_SECRET" --region "$AWS_REGION" >/dev/null
+            fi
+          fi
+          echo "::add-mask::${JWT_SECRET}"
+          echo "artifact_bucket=${ARTIFACT_BUCKET}" >> "$GITHUB_OUTPUT"
+          echo "jwt_secret=${JWT_SECRET}" >> "$GITHUB_OUTPUT"
+
+          aws ses verify-email-identity --email-address "$SES_SENDER_EMAIL" --region "$AWS_REGION" 2>/dev/null || true
+
+      - name: Package & Deploy AWS CloudFormation Stack
+        working-directory: backend
+        run: |
+          aws cloudformation package \
+            --template-file .aws-build/template.yaml \
+            --s3-bucket "${{ steps.prep.outputs.artifact_bucket }}" \
+            --output-template-file .aws-build/packaged.yaml \
+            --region "$AWS_REGION"
+
+          STATUS=$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" --region "$AWS_REGION" --query "Stacks[0].StackStatus" --output text 2>/dev/null || true)
+          if [ "$STATUS" = "ROLLBACK_COMPLETE" ]; then
+            aws cloudformation delete-stack --stack-name "$STACK_NAME" --region "$AWS_REGION"
+            aws cloudformation wait stack-delete-complete --stack-name "$STACK_NAME" --region "$AWS_REGION"
+          fi
+
+          PARAMS=(
+            "SesSenderEmail=${SES_SENDER_EMAIL}"
+            "JwtSigningSecret=${{ steps.prep.outputs.jwt_secret }}"
+            "UseCustomerKmsKey=false"
+            "LocalEmailSandboxPreview=${LOCAL_EMAIL_SANDBOX_PREVIEW}"
+          )
+          if [ -n "$BUDGET_ALERT_EMAIL" ]; then
+            PARAMS+=("BudgetAlertEmail=${BUDGET_ALERT_EMAIL}")
+          fi
+          if [ -n "$CUSTOM_DOMAIN_NAME" ] && [ -n "$ACM_CERTIFICATE_ARN" ]; then
+            PARAMS+=("CustomDomainName=${CUSTOM_DOMAIN_NAME}" "AcmCertificateArn=${ACM_CERTIFICATE_ARN}")
+          fi
+
+          aws cloudformation deploy \
+            --template-file .aws-build/packaged.yaml \
+            --stack-name "$STACK_NAME" \
+            --region "$AWS_REGION" \
+            --capabilities CAPABILITY_IAM CAPABILITY_AUTO_EXPAND \
+            --no-fail-on-empty-changeset \
+            --parameter-overrides "${PARAMS[@]}"
+
+      - name: Export stack outputs
+        id: stack
+        run: |
+          get_out() {
+            aws cloudformation describe-stacks \
+              --stack-name "$STACK_NAME" \
+              --region "$AWS_REGION" \
+              --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue | [0]" \
+              --output text
+          }
+          echo "api_url=$(get_out ApiUrl)" >> "$GITHUB_OUTPUT"
+          echo "frontend_url=$(get_out FrontendUrl)" >> "$GITHUB_OUTPUT"
+          echo "frontend_bucket=$(get_out FrontendBucketName)" >> "$GITHUB_OUTPUT"
+          echo "dist_id=$(get_out CloudFrontDistributionId)" >> "$GITHUB_OUTPUT"
+
+      - name: Build static Next.js frontend & sync to S3 + CloudFront
+        working-directory: frontend
+        env:
+          NEXT_OUTPUT_EXPORT: '1'
+          NEXT_PUBLIC_API_URL: ${{ steps.stack.outputs.api_url }}
+        run: |
+          npm ci
+          npm run build
+          aws s3 sync out/_next/static "s3://${{ steps.stack.outputs.frontend_bucket }}/_next/static" --delete --cache-control "public,max-age=31536000,immutable" --region "$AWS_REGION"
+          aws s3 sync out "s3://${{ steps.stack.outputs.frontend_bucket }}" --delete --exclude "_next/static/*" --cache-control "public,max-age=0,must-revalidate" --region "$AWS_REGION"
+          aws cloudfront create-invalidation --distribution-id "${{ steps.stack.outputs.dist_id }}" --paths "/*" >/dev/null
+
+      - name: Live post-deploy smoke verification & summary
+        run: |
+          API_URL="${{ steps.stack.outputs.api_url }}"
+          FRONTEND_URL="${{ steps.stack.outputs.frontend_url }}"
+          curl -sf "${API_URL}/impact" | grep -q "active_shelters"
+          curl -sf -o /dev/null "${FRONTEND_URL}/"
+          curl -sf -o /dev/null "${FRONTEND_URL}/shelters"
+          {
+            echo "### Kosa Deployed to AWS (${AWS_REGION})"
+            echo "- **Frontend (HTTPS):** ${FRONTEND_URL}"
+            echo "- **Backend API:** ${API_URL}"
+            echo "- **CloudFormation Stack:** \`${STACK_NAME}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
