@@ -102,6 +102,6 @@ See [DEPLOY_AWS.md](DEPLOY_AWS.md) for IAM prerequisites, SES configuration, cos
 
 ## Contributors (Team GitIgnore)
 
-- **Vishvajitsinh Gohil** (Team Lead)
-- **Rishabh Kankariya**
-- **Vraj Patel**
+- **Vishvajitsinh Gohil** ([@Vishvajit1947](https://github.com/Vishvajit1947)) - Team Lead
+- **Rishabh Kankariya** ([@rishabhkankariya](https://github.com/rishabhkankariya))
+- **Vraj Patel** ([@VRAJPATEL621204](https://github.com/VRAJPATEL621204))
